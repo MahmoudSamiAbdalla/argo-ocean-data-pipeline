@@ -277,11 +277,9 @@ Depth layers are assigned by pressure, where 1 dbar is approximately 1 m: Epipel
 
 ## Team
 
-Team 2, Suez Canal University:
+Suez Canal University:
 
 - Dr. Mahmoud Sami
-- Mazen Abdelkawey
-- Ahmed Abelghany
-- Sameh Sobhy
+
 - Mahmoud Nasr
 - Ahlam Tarek
