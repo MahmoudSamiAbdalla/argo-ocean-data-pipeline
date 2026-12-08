@@ -1,8 +1,6 @@
-# Data: the shipped float profiles and the compressed processed dataset are tracked.
-# Everything else under data/ (download cache, uncompressed CSV, local inputs) is not.
+# Data: the shipped float profiles are tracked; everything else under data/ is not.
 data/raw/
-data/processed/*
-!data/processed/readings_clean.csv.gz
+data/processed/
 
 # databases
 *.db
