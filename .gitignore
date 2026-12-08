@@ -1,6 +1,10 @@
-# data and artifacts (never committed)
-data/
-*.nc
+# Data: the shipped float profiles and the compressed processed dataset are tracked.
+# Everything else under data/ (download cache, uncompressed CSV, local inputs) is not.
+data/raw/
+data/processed/*
+!data/processed/readings_clean.csv.gz
+
+# databases
 *.db
 *.sqlite
 *.sqlite3

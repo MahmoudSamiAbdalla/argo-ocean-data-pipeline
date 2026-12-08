@@ -10,6 +10,7 @@ An end-to-end pipeline that turns Argo float NetCDF profiles into a queryable st
 - [Airflow DAG](#airflow-dag)
 - [dbt transformation](#dbt-transformation)
 - [Repository layout](#repository-layout)
+- [Data included in the repository](#data-included-in-the-repository)
 - [Quick start with Docker](#quick-start-with-docker)
 - [Running without Docker](#running-without-docker)
 - [Configuration](#configuration)
@@ -24,7 +25,7 @@ Argo floats publish temperature, salinity and pressure profiles as NetCDF files,
 
 This project does it once, in code, and keeps the output in a dimensional model:
 
-- **Phase 1** (`argo_phase1.py`) downloads Argo profiles from the Ifremer GDAC with an on-disk cache, decodes the NetCDF variables, prefers the calibrated `*_ADJUSTED` values when they are present, keeps only measurements whose quality flag is `1` (good) or `2` (probably good), and writes one flat row per measurement to `data/processed/readings_clean.csv`.
+- **Phase 1** (`argo_phase1.py`) downloads Argo profiles from the Ifremer GDAC with an on-disk cache, decodes the NetCDF variables, prefers the calibrated `*_ADJUSTED` values when they are present, keeps only measurements whose quality flag is `1` (good) or `2` (probably good), and writes one flat row per measurement to `data/processed/readings_clean.csv`. When profile files are already present in `data/floats/`, they are used instead of a download, which is how the repository runs without network access.
 - **Phase 2** (`argo_phase2.py`) builds a star schema in pandas, four dimensions and one fact table, and bulk loads it into SQL Server with `fast_executemany`, or into a local SQLite file for testing. It then runs verification queries against the loaded warehouse.
 - **dbt** (`dbt_ocean/`) holds the business summary as versioned, tested SQL: `mart_layer_year_summary`, a view with the averages per depth layer and year.
 - **Airflow** (`airflow/dags/argo_pipeline_dag.py`) runs extract, load, dbt and a quality gate in order, weekly, with retries.
@@ -157,6 +158,11 @@ The project is `dbt_ocean` with profile `dbt_ocean`. All five warehouse tables a
 ├── argo_phase1.py                          # extract + clean NetCDF to a flat frame and CSV
 ├── argo_phase2.py                          # star schema build, bulk load, verification queries
 ├── argo_dashboard.py                       # Streamlit + Folium dashboard
+├── data/
+│   ├── floats/                             # 18 Argo profile files, shipped with the repository
+│   │   └── *_prof.nc
+│   └── processed/
+│       └── readings_clean.csv.gz           # processed dataset, gzip of readings_clean.csv
 ├── airflow/
 │   └── dags/
 │       └── argo_pipeline_dag.py            # DAG argo_ocean_pipeline
@@ -173,6 +179,19 @@ The project is `dbt_ocean` with profile `dbt_ocean`. All five warehouse tables a
 ├── requirements.txt
 └── .gitignore
 ```
+
+## Data included in the repository
+
+So that a clone runs without downloading anything first, the repository carries both the inputs and the processed output.
+
+- **`data/floats/`** holds the 18 Argo profile files, `1901560_prof.nc` through `6902746_prof.nc`, 70,670,308 bytes in total, the largest one 17,299,836 bytes. `argo_phase1.py` uses any `*_prof.nc` found in that folder instead of downloading from the Ifremer GDAC.
+- **`data/processed/readings_clean.csv.gz`** is the processed dataset, a plain gzip of `readings_clean.csv` at 9,706,845 bytes. It contains 1,322,206 readings from those 18 floats, covering 2006 to 2026, with the columns `float_id`, `cycle_number`, `profile_time`, `latitude`, `longitude`, `pressure_dbar`, `temperature_c`, `salinity_psu` and `year`.
+
+```bash
+gunzip -k data/processed/readings_clean.csv.gz   # restores data/processed/readings_clean.csv (108,263,142 bytes)
+```
+
+The pipeline itself does not read the compressed file: `argo_phase1.py` rebuilds `readings_clean.csv` from the NetCDF files in `data/floats/`, and `argo_phase2.py` loads the warehouse from that same in-memory frame. The gzip is there so the processed dataset can be inspected, or loaded into another tool, without running the pipeline again.
 
 ## Quick start with Docker
 
@@ -268,12 +287,13 @@ Depth layers are assigned by pressure, where 1 dbar is approximately 1 m: Epipel
 
 ## What is not in this repository
 
-- `data/` in any form: downloaded NetCDF files (`data/raw`), local inputs (`data/floats`) and the processed CSV (`data/processed`).
-- Any `*.nc`, `*.db`, `*.sqlite` file, so no warehouse dump and no test database.
+- `data/raw/`, the download cache that `argo_phase1.py` writes when it fetches from the GDAC.
+- The uncompressed `data/processed/readings_clean.csv`, at 108,263,142 bytes. The repository carries the gzip instead.
+- Any `*.db` or `*.sqlite` file, so no warehouse dump and no test database.
 - Virtual environments, `__pycache__`, `*.pyc`, editor and OS files.
 - Secrets: `.env` files, logs and passwords. The SQL Server password is required from the environment and the dbt password from `DBT_PASSWORD`; neither has a value in the repository.
 
-`.gitignore` enforces the list above, so a `data/` folder or a downloaded profile cannot be committed by accident.
+`.gitignore` tracks `data/floats/` and `data/processed/readings_clean.csv.gz` and ignores the rest of `data/`, so a download cache, an uncompressed CSV or a database file cannot be committed by accident.
 
 ## Team
 
