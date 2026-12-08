@@ -276,10 +276,8 @@ Depth layers are assigned by pressure, where 1 dbar is approximately 1 m: Epipel
 `.gitignore` enforces the list above, so a `data/` folder or a downloaded profile cannot be committed by accident.
 
 ## Team
-
-Suez Canal University:
-
 - Dr. Mahmoud Sami
-
+- Associate Professor of Marine Science
+- Suez Canal University
 - Mahmoud Nasr
 - Ahlam Tarek
