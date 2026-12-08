@@ -1,0 +1,8 @@
+name: dbt_ocean
+version: "1.0"
+profile: dbt_ocean
+model-paths: ["models"]
+models:
+  dbt_ocean:
+    marts:
+      +materialized: view

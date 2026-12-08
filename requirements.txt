@@ -1,0 +1,10 @@
+pandas
+xarray
+netCDF4
+requests
+numpy
+sqlalchemy
+pyodbc
+streamlit
+folium
+plotly

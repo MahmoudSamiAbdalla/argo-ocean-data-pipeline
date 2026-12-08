@@ -1,0 +1,10 @@
+version: 2
+sources:
+  - name: ocean
+    schema: dbo
+    tables:
+      - name: FactOceanReadings
+      - name: DimFloat
+      - name: DimTime
+      - name: DimDepthLayer
+      - name: DimLocation

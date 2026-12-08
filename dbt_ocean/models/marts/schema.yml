@@ -1,0 +1,8 @@
+version: 2
+models:
+  - name: mart_layer_year_summary
+    columns:
+      - name: LayerName
+        tests: [not_null]
+      - name: Readings
+        tests: [not_null]

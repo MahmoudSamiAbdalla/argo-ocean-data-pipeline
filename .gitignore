@@ -1,0 +1,26 @@
+# data and artifacts (never committed)
+data/
+*.nc
+*.db
+*.sqlite
+*.sqlite3
+
+# python envs and caches
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# local secrets and logs
+.env
+.env.*
+*.log
+secrets*
+!secrets.example*
+
+# os/editor noise
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,33 @@
+# docker compose up -d sqlserver            (start the warehouse)
+# docker compose run --rm pipeline          (extract -> clean -> star schema -> load)
+# docker compose up dashboard               (open http://localhost:8501)
+# لازم تحدد باسورد SQL Server الأول (مفيش باسورد مكتوب في الملف):
+#   set MSSQL_SA_PASSWORD=<باسورد قوي>       (ويندوز)   أو   export MSSQL_SA_PASSWORD=...
+#   أو حطه في ملف .env جنب الملف ده بالشكل:  MSSQL_SA_PASSWORD=<باسورد قوي>
+# لو مش محدد، docker compose هيقف ويقولك تحطه.
+x-db-url: &dburl "mssql+pyodbc://sa:${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD before running (env var or .env file)}@sqlserver:1433/OceanDB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD before running (env var or .env file)}"
+    # host port bound to 127.0.0.1 only (SSMS on this machine); the containers talk over the compose network
+    ports: ["127.0.0.1:1433:1433"]
+    volumes: ["sqldata:/var/opt/mssql"]
+  pipeline:
+    build: .
+    command: ["python", "argo_phase2.py", "--overwrite"]  # drops/recreates the 5 tables in the container DB
+    environment:
+      ARGO_DB_URL: *dburl
+    volumes: ["./data:/app/data"]
+    depends_on: [sqlserver]
+    profiles: ["jobs"]
+  dashboard:
+    build: .
+    environment:
+      ARGO_DB_URL: *dburl
+    ports: ["8501:8501"]
+    depends_on: [sqlserver]
+volumes:
+  sqldata:
