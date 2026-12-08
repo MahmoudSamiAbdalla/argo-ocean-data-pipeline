@@ -1,100 +1,287 @@
-# Ocean Data Engineering Pipeline (ARGO)
+# ARGO Ocean Data Pipeline
 
-> **Quick start (English).** ARGO float data (NetCDF from the Ifremer GDAC) is cleaned and loaded into a
-> star schema on SQL Server, with dbt marts, an Airflow DAG and a Streamlit/Folium dashboard.
-> The rest of this README is in Arabic; the commands below are everything needed to run it.
->
-> 1. `export MSSQL_SA_PASSWORD='<a strong password>'` (or put `MSSQL_SA_PASSWORD=...` in a `.env` file next to
->    `docker-compose.yml`). No password is stored in the repo; `docker compose` stops and asks for one if it is unset.
-> 2. `docker compose up -d sqlserver`
-> 3. `docker compose run --rm pipeline`  (extract -> clean -> star schema -> load)
-> 4. `docker compose up dashboard`  -> http://localhost:8501
->
-> Without Docker: `pip install -r requirements.txt`, then `python argo_phase1.py` and `python argo_phase2.py`
-> (`--sqlite` for a local SQLite test file, `--overwrite` to skip the confirmation prompt), then
-> `streamlit run argo_dashboard.py`. Optional dbt marts: `pip install dbt-sqlserver`, set `DBT_PASSWORD`,
-> then `cd dbt_ocean && dbt run --profiles-dir . && dbt test --profiles-dir .`.
->
-> **Warning:** `argo_phase2.py` drops and recreates the five warehouse tables in `OceanDB` (it asks for the
-> database name to confirm on SQL Server unless `--overwrite` / `ARGO_OVERWRITE=1` is set). Back up first.
-> Airflow and dbt details are in the Arabic sections below; `data/` and `*.nc` files are git-ignored.
+An end-to-end pipeline that turns Argo float NetCDF profiles into a queryable star schema in SQL Server, orchestrated by Airflow, transformed by dbt and explored in a Streamlit dashboard.
 
-## الفكرة
-منصة هندسة بيانات: بتسحب بيانات عوامات ARGO (حرارة/ملوحة/ضغط) بصيغة NetCDF من Ifremer، تنضّفها، وتحطها في Star Schema على SQL Server (OceanDB)، وبعدها داشبورد Streamlit + Folium.
+## Contents
 
-## المعمارية
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Pipeline stages](#pipeline-stages)
+- [Airflow DAG](#airflow-dag)
+- [dbt transformation](#dbt-transformation)
+- [Repository layout](#repository-layout)
+- [Quick start with Docker](#quick-start-with-docker)
+- [Running without Docker](#running-without-docker)
+- [Configuration](#configuration)
+- [Dashboard](#dashboard)
+- [Data model](#data-model)
+- [What is not in this repository](#what-is-not-in-this-repository)
+- [Team](#team)
+
+## Overview
+
+Argo floats publish temperature, salinity and pressure profiles as NetCDF files, one file per float, on the Ifremer GDAC. Each file holds a profile-by-level array plus a quality flag for every single measurement. Answering even a narrow question, such as the average temperature of a depth layer per year, means downloading files, flattening a two-dimensional array into rows, filtering on the quality flags and reshaping the result into something a BI tool can query. Doing that by hand for a handful of floats takes days and cannot be repeated.
+
+This project does it once, in code, and keeps the output in a dimensional model:
+
+- **Phase 1** (`argo_phase1.py`) downloads Argo profiles from the Ifremer GDAC with an on-disk cache, decodes the NetCDF variables, prefers the calibrated `*_ADJUSTED` values when they are present, keeps only measurements whose quality flag is `1` (good) or `2` (probably good), and writes one flat row per measurement to `data/processed/readings_clean.csv`.
+- **Phase 2** (`argo_phase2.py`) builds a star schema in pandas, four dimensions and one fact table, and bulk loads it into SQL Server with `fast_executemany`, or into a local SQLite file for testing. It then runs verification queries against the loaded warehouse.
+- **dbt** (`dbt_ocean/`) holds the business summary as versioned, tested SQL: `mart_layer_year_summary`, a view with the averages per depth layer and year.
+- **Airflow** (`airflow/dags/argo_pipeline_dag.py`) runs extract, load, dbt and a quality gate in order, weekly, with retries.
+- **Phase 3** (`argo_dashboard.py`) serves a Streamlit dashboard with float tracks on a Folium map, a temperature-versus-depth curve and a per-layer summary table.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph sources["Data sources"]
+    GDAC["Ifremer GDAC<br/>data-argo.ifremer.fr/dac"]
+    LOCAL["Local profiles<br/>data/floats/*_prof.nc"]
+  end
+
+  subgraph pipeline["Pipeline image (python:3.11-slim + ODBC Driver 18)"]
+    P1["argo_phase1.py<br/>extract + clean"]
+    CSV[("data/processed/<br/>readings_clean.csv")]
+    P2["argo_phase2.py<br/>star schema + bulk load"]
+    DBT["dbt_ocean<br/>dbt run + dbt test"]
+  end
+
+  subgraph warehouse["SQL Server 2022 container"]
+    SQL[("OceanDB<br/>4 dimensions + FactOceanReadings")]
+  end
+
+  subgraph serving["Serving"]
+    DASH["argo_dashboard.py<br/>Streamlit, port 8501"]
+  end
+
+  subgraph orchestration["Orchestration (Airflow, run separately)"]
+    WS["Airflow webserver<br/>port 8080"]
+    SCHED["Airflow scheduler"]
+    DAG["DAG argo_ocean_pipeline<br/>schedule: weekly"]
+  end
+
+  GDAC --> P1
+  LOCAL --> P1
+  P1 --> CSV
+  P1 -->|"load_all() in process"| P2
+  P2 -->|"bulk load"| SQL
+  DBT -->|"reads the sources, creates the mart view"| SQL
+  SQL --> DASH
+  WS --> DAG
+  SCHED --> DAG
+  DAG -->|"triggers the pipeline tasks"| pipeline
 ```
-Ifremer GDAC (NetCDF)
-   -> argo_phase1.py   extract + clean (xarray/pandas, QC filter, vectorised)
-   -> argo_phase2.py   star schema + bulk load (SQLAlchemy + pyodbc fast_executemany)
-        DimFloat, DimTime, DimLocation, DimDepthLayer, FactOceanReadings
-   -> dbt_ocean/       marts (SQL versioned + tests)
-   -> argo_dashboard.py  Streamlit + Folium (filters: Float, Year)
-Airflow DAG (airflow/dags) بيشغّل الخطوات بالترتيب weekly + retries + quality check
-Docker Compose: sqlserver + pipeline + dashboard
+
+`docker-compose.yml` defines three services: `sqlserver` (`mcr.microsoft.com/mssql/server:2022-latest`, host port bound to `127.0.0.1:1433` only), `pipeline` (a one-shot run of `argo_phase2.py`, behind the `jobs` profile, mounting `./data`) and `dashboard` (Streamlit on port `8501`). The pipeline and the dashboard share one image built from the `Dockerfile`, which installs the Microsoft ODBC Driver 18 so `pyodbc` can reach SQL Server. Airflow is not part of the compose file: it runs on the host or in its own container, reads the project folder through `ARGO_HOME` and triggers the same scripts.
+
+## Pipeline stages
+
+```mermaid
+flowchart TD
+  A["Argo profile NetCDF<br/>one file per float"] --> B
+
+  subgraph phase1["Phase 1: extract + clean (argo_phase1.py)"]
+    B["Download with cache<br/>data/raw/WMO_prof.nc"]
+    C["Decode with xarray<br/>prefer TEMP_ADJUSTED, PSAL_ADJUSTED, PRES_ADJUSTED"]
+    D["Vectorised flatten<br/>profile x level to one row per measurement"]
+    E["QC filter<br/>keep flags 1 and 2, null out bad temperature or salinity"]
+    B --> C --> D --> E
+  end
+
+  E --> F["Flat readings<br/>float_id, cycle_number, profile_time, latitude, longitude,<br/>pressure_dbar, temperature_c, salinity_psu, year"]
+  E --> G[("data/processed/readings_clean.csv")]
+
+  F --> H
+
+  subgraph phase2["Phase 2: star schema + load (argo_phase2.py)"]
+    H["build_star<br/>split readings into dimensions and fact"]
+    I["Create OceanDB if missing"]
+    J["Drop and recreate 5 tables"]
+    K["Bulk load with to_sql<br/>fast_executemany, chunksize 50000"]
+    L["Verification queries<br/>row counts, averages, orphan check"]
+    H --> I --> J --> K --> L
+  end
+
+  K --> M[("SQL Server OceanDB<br/>DimFloat, DimTime, DimLocation, DimDepthLayer, FactOceanReadings")]
+  M --> N["dbt mart_layer_year_summary<br/>view: averages per depth layer and year"]
+  M --> O["argo_dashboard.py<br/>Streamlit + Folium"]
 ```
 
-## ليه كل خطوة (Why)
-- **Star Schema**: الـFact فيها أرقام ومفاتيح بس، والوصف في الـDimensions، فالـJoins والتجميعات أسرع والتخزين أقل.
-- **Bulk load**: `to_sql` + `fast_executemany` بدل loop صف-صف.
-- **QC filter**: بنستبعد قياسات ARGO اللي علامة جودتها مش 1 أو 2، ونفضّل القيم المعايَرة `_ADJUSTED`.
-- **Docker**: نفس البيئة على أي جهاز. **Airflow**: ترتيب + إعادة محاولة + سجل. **dbt**: التحويلات كـSQL بإصدارات واختبارات.
+Phase 1 never writes into the warehouse and Phase 2 never touches NetCDF beyond calling `argo_phase1.load_all()` in process, so each stage can be run and checked on its own. A file that fails to parse is logged and skipped instead of stopping the run; an empty result is raised as an error.
 
-## بيانات جاهزة عندك
-لو عندك ملفات ARGO (`*_prof.nc`) حطها في فولدر `data/floats/` جنب السكريبتات، والـpipeline هيستخدمها بدل التحميل (من غير نت). لو مفيش، بيحمّل العوامة الموجودة في FLOATS.
-الملف اللي بيفشل في القراءة بيتخطّى مع تحذير ومش بيوقف التشغيل.
+## Airflow DAG
 
-## تشغيل بـ Docker (الأسهل)
+```mermaid
+flowchart LR
+  T1["extract_and_clean<br/>PythonOperator"] --> T2["build_and_load_star_schema<br/>PythonOperator"]
+  T2 --> T3["dbt_run_and_test<br/>PythonOperator"]
+  T3 --> T4["quality_check<br/>PythonOperator<br/>trigger_rule: NONE_FAILED"]
 ```
-docker compose up -d sqlserver
-docker compose run --rm pipeline
-docker compose up dashboard      # http://localhost:8501
+
+`dag_id` is `argo_ocean_pipeline`, `schedule` is `@weekly`, `catchup` is off and the start date is 2026-01-01. Default arguments set two retries with a five minute delay.
+
+- `extract_and_clean` calls `argo_phase1.main()`, which downloads or reuses the cached files and writes `data/processed/readings_clean.csv`.
+- `build_and_load_star_schema` calls `argo_phase1.load_all()`, creates the database if it is missing, builds the star schema and loads it. On SQL Server this drops and recreates the five tables, so the worker needs `ARGO_OVERWRITE=1`.
+- `dbt_run_and_test` runs `dbt run --profiles-dir .` and `dbt test --profiles-dir .` inside `dbt_ocean/`. With `ARGO_SKIP_DBT=1` the task ends in the skipped state rather than reporting a false success, which is how a SQLite test run avoids dbt.
+- `quality_check` fails the DAG when the fact table is empty or when the orphan check returns a non-zero count. It uses `NONE_FAILED`, so the checks still run when dbt was skipped but never after a failure.
+
+The DAG imports `argo_phase1` and `argo_phase2` from `ARGO_HOME` (default `/opt/argo`), so the project folder has to be mounted at that path, or the variable set to wherever it lives.
+
+## dbt transformation
+
+```mermaid
+flowchart LR
+  subgraph src["dbt sources: ocean (schema dbo)"]
+    F["FactOceanReadings"]
+    DL["DimDepthLayer"]
+    DT["DimTime"]
+    DF["DimFloat<br/>declared, not joined"]
+    DC["DimLocation<br/>declared, not joined"]
+  end
+
+  F --> MART
+  DL --> MART
+  DT --> MART
+
+  MART["mart_layer_year_summary<br/>materialized: view<br/>LayerName, DepthLayerKey, Year,<br/>AvgTempC, AvgSalinity, Readings"]
+
+  MART --> OUT["dbt tests<br/>LayerName not_null<br/>Readings not_null"]
 ```
-**الباسورد مطلوب قبل أي أمر** (مفيش باسورد مكتوب في الملف): `set MSSQL_SA_PASSWORD=<باسورد قوي>` على ويندوز، أو حطه في ملف `.env` جنب `docker-compose.yml`. لو مش محدد، `docker compose` هيقف ويقولك تحطه. منفذ SQL Server مربوط بـ `127.0.0.1:1433` بس (مش مفتوح على الشبكة)، والـdashboard على `8501`.
 
-## تحذير مهم: التحميل بيمسح الجداول
-`argo_phase2.py` بيعمل DROP وإعادة إنشاء لـ 5 جداول (DimFloat, DimTime, DimLocation, DimDepthLayer, FactOceanReadings) في قاعدة OceanDB. على SQL Server بيطبع تحذير بالقاعدة والجداول وبيطلب منك تكتب اسم القاعدة، او تشغّل بـ `--overwrite` (او `ARGO_OVERWRITE=1` في Airflow). مع SQLite مفيش تأكيد. ملف docker-compose بيستخدم `--overwrite` للـpipeline عشان القاعدة جوه الكونتينر. لو في جداول مهمة بنفس الأسماء، اعمل Backup الأول.
+The project is `dbt_ocean` with profile `dbt_ocean`. All five warehouse tables are declared as sources under the `ocean` source, schema `dbo`. The single mart is materialised as a view, so the numbers are always computed from the current fact table, and `schema.yml` tests that `LayerName` and `Readings` are never null. The connection comes from `profiles.yml`: type `sqlserver`, database `OceanDB`, schema `dbo`, server `DBT_SERVER` (default `localhost`), user `DBT_USER` (default `sa`) and password from `DBT_PASSWORD`, with `trust_cert` enabled.
 
-## مشكلة SSL عند التحميل
-ماتوقفش التحقق من الشهادة. استخدم ملفات `data/floats/*_prof.nc` المحلية (من غير نت)، او أصلح الثقة: حدّث Windows/Python (`pip install -U certifi`)، او لو الشبكة بتستخدم بروكسي/شهادة شركة اضبط `REQUESTS_CA_BUNDLE` على ملف الشهادة.
+## Repository layout
 
-## معالجة الأخطاء والـLogging
-- كل سكريبت بيعمل log لكل خطوة: `STEP start: <اسم الخطوة>` و`STEP done: <اسم الخطوة>`، ولو خطوة فشلت بيطبع `STEP failed: <اسم الخطوة> -> <السبب>`.
-- `argo_phase2.py` فيه `try/except` حوالين كل خطوة (تكوين الـengine، الاتصال، إنشاء القاعدة، الاستخراج، بناء الـstar schema، إنشاء الجداول، تحميل كل جدول لوحده، واستعلامات التحقق). الفشل بيتحوّل لـ`StepError` فيها اسم الخطوة ورسالة مفهومة، وبيترمي تاني (مش بيتخفي) عشان Airflow يعلّم الـtask فاشلة.
-- رسائل الأعطال الشائعة بتتترجم لسبب واضح: مش لاقي ODBC driver، login failed، القاعدة مش موجودة، السيرفر مش راد، أو pyodbc مش متثبت.
-- `argo_phase1.py`: بيسجّل كل ملف بيقراه وعدد الصفوف النضيفة، ولو ملف فشل بيتخطّى بتحذير من غير ما يوقف التشغيل، ولو مفيش ولا صف نضيف بيرمي خطأ واضح.
-
-## تشغيل Airflow UI (ويندوز)
 ```
-pip install "apache-airflow==3.3.2"
-set AIRFLOW_HOME=%USERPROFILE%\airflow
-set AIRFLOW__CORE__DAGS_FOLDER=C:\path\to\ocean-argo-project\airflow\dags
-set ARGO_HOME=C:\path\to\ocean-argo-project
-set ARGO_DB_URL=sqlite:///%ARGO_HOME%\ocean_test.db      (تجربة محلية)  أو  mssql+pyodbc://... للـSQL Server
-set ARGO_SKIP_DBT=1        (لو مش مثبت dbt-sqlserver، الـtask تبقى skipped مش success)
-airflow db migrate
-airflow standalone
+.
+├── argo_phase1.py                          # extract + clean NetCDF to a flat frame and CSV
+├── argo_phase2.py                          # star schema build, bulk load, verification queries
+├── argo_dashboard.py                       # Streamlit + Folium dashboard
+├── airflow/
+│   └── dags/
+│       └── argo_pipeline_dag.py            # DAG argo_ocean_pipeline
+├── dbt_ocean/
+│   ├── dbt_project.yml
+│   ├── profiles.yml
+│   └── models/
+│       ├── sources.yml
+│       └── marts/
+│           ├── mart_layer_year_summary.sql
+│           └── schema.yml
+├── Dockerfile                              # python:3.11-slim + ODBC Driver 18, dashboard by default
+├── docker-compose.yml                      # sqlserver, pipeline (jobs profile), dashboard
+├── requirements.txt
+└── .gitignore
 ```
-بعد كده افتح `http://localhost:8080`، فعّل الـDAG `argo_ocean_pipeline` وشغّله (Trigger)، وتابع الحالة في Grid view والـLog من صفحة الـtask. على SQL Server حط `ARGO_OVERWRITE=1` للـworker عشان الـDAG يقدر يعيد بناء الجداول.
 
-## تشغيل بدون Docker (ويندوز)
+## Quick start with Docker
+
+SQL Server refuses to start without an SA password, so the compose file requires one from the environment:
+
+```bash
+# Linux / macOS
+export MSSQL_SA_PASSWORD='<a strong password>'
+
+# Windows (cmd)
+set MSSQL_SA_PASSWORD=<a strong password>
 ```
+
+Alternatively put `MSSQL_SA_PASSWORD=<a strong password>` in a `.env` file next to `docker-compose.yml`. If the variable is missing, `docker compose` stops with a message instead of starting a broken stack.
+
+```bash
+docker compose up -d sqlserver      # warehouse on 127.0.0.1:1433
+docker compose run --rm pipeline    # extract, clean, build the star schema, load
+docker compose up dashboard         # http://localhost:8501
+```
+
+The `pipeline` service runs `python argo_phase2.py --overwrite`, because the database inside the container is disposable and there is no terminal to confirm the drop interactively.
+
+## Running without Docker
+
+```bash
 pip install -r requirements.txt
-python argo_phase2.py            # على SQL Server: هيحذّر وتكتب اسم القاعدة (OceanDB) للتأكيد
-python argo_phase2.py --overwrite  # من غير سؤال (للاستخدام الآلي)
-python argo_phase2.py --sqlite   # للتجربة (ملف ocean_test.db، من غير تأكيد)
+python argo_phase1.py                 # writes data/processed/readings_clean.csv
+python argo_phase2.py                 # loads OceanDB, asks you to type the database name first
+python argo_phase2.py --overwrite     # same, without the confirmation prompt
+python argo_phase2.py --sqlite        # local test: ocean_test.db, no SQL Server needed
+streamlit run argo_dashboard.py       # dashboard on http://localhost:8501
+```
+
+Without Docker you also need the Microsoft ODBC Driver 18 for SQL Server installed for `pyodbc`. If the driver is missing, or the login fails, or the server is unreachable, `argo_phase2.py` reports which step failed and the likely cause instead of a raw traceback.
+
+For a dashboard over the SQLite test file:
+
+```bash
+set ARGO_USE_SQLITE=1
 streamlit run argo_dashboard.py
 ```
 
-## Airflow / dbt
-- ضع المشروع في `/opt/argo` على Airflow وحط الـDAG في فولدر dags. الـDAG: extract -> load -> dbt -> quality_check.
-- dbt: `pip install dbt-sqlserver`، اضبط DBT_PASSWORD، ثم `cd dbt_ocean && dbt run --profiles-dir . && dbt test --profiles-dir .`
+### Flags and the destructive reload
 
-## حالة الاختبار
-مختبر فعليًا هنا (لينكس): المراحل 1-2 على SQLite بالداتا الحقيقية (17 عوامة، 1,311,907 صف في الـFact، 0 orphans)، وAirflow 3.3.2 اشتغل كـscheduler + api-server + dag-processor وتم تشغيل الـDAG من الـUI: `extract_and_clean` و`build_and_load_star_schema` و`quality_check` نجحوا، و`dbt_run_and_test` اتعلمت skipped (ARGO_SKIP_DBT=1).
+`argo_phase2.py` performs a full refresh. It **drops and recreates** `DimFloat`, `DimTime`, `DimLocation`, `DimDepthLayer` and `FactOceanReadings`, then reloads them. All existing rows in those five tables are deleted.
 
-مختبر فعليًا على ويندوز (7 ديسمبر 2026، جهازك): SQL Server 2022 حقيقي، تحميل OceanDB (18 عوامة، 1,322,206 صف)، الداشبورد قارئ من القاعدة، والـDAG اشتغل من واجهة Airflow 2.9 جوه Docker (extract وload نجحوا، dbt skipped).
-**لسه غير متجرب:** `dbt` على SQL Server (dbt-sqlserver + DBT_PASSWORD) و`dbt_run_and_test` جوه Airflow.
+- On SQL Server the script prints the database name and the table list, then requires you to type the database name to continue.
+- `--overwrite` (or `ARGO_OVERWRITE=1`) skips the prompt. This is what the compose `pipeline` service and the Airflow worker use.
+- With `--sqlite` there is no prompt, because the target is a throwaway test file.
+- When the script runs without a terminal and without `--overwrite`, it refuses to continue rather than waiting forever.
 
-## أفكار للعرض التقديمي
-المشكلة (أيام تنضيف) -> الحل (pipeline) -> الـStar Schema -> demo للداشبورد -> الـscale (Docker/Airflow/dbt) -> الأرقام (عدد الصفوف، زمن التحميل).
+Take a backup before pointing it at a database that holds anything you care about.
+
+## Configuration
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `MSSQL_SA_PASSWORD` | `docker-compose.yml` | Required by the SQL Server container and by the connection string it builds. No password is stored in the repository. |
+| `ARGO_DB_URL` | `argo_phase2.py`, `argo_dashboard.py` | Full SQLAlchemy URL, for example a SQL login. When unset, a Windows trusted connection to `ARGO_SERVER` is used. |
+| `ARGO_SERVER` | `argo_phase2.py` | SQL Server host, default `localhost`. |
+| `ARGO_ODBC_DRIVER` | `argo_phase2.py` | ODBC driver name, default `ODBC Driver 18 for SQL Server`. |
+| `ARGO_OVERWRITE` | `argo_phase2.py`, DAG | `1` skips the destructive reload confirmation. |
+| `ARGO_USE_SQLITE` | `argo_dashboard.py` | `1` makes the dashboard read the local `ocean_test.db`. |
+| `ARGO_HOME` | DAG | Project folder the DAG imports from, default `/opt/argo`. |
+| `ARGO_SKIP_DBT` | DAG | `1` marks the dbt task as skipped instead of failing on a SQLite-only run. |
+| `DBT_SERVER`, `DBT_USER`, `DBT_PASSWORD` | `dbt_ocean/profiles.yml` | dbt connection: server (default `localhost`), user (default `sa`) and the password, which has no default. |
+
+## Dashboard
+
+`argo_dashboard.py` reads the warehouse through SQLAlchemy and aggregates in the database, so the browser only receives small result sets. Two sidebar filters, float ID and year, drive every panel.
+
+- **KPI row:** total readings, number of floats, number of profiles, average temperature and average salinity. The averages are weighted by the non-null counts, so missing salinity does not skew them.
+- **Float trajectories:** a Folium map with one coloured track per float. Lines are split at the dateline, and longitudes are unwrapped around their median before the view is fitted, so a float crossing 180 degrees is not drawn across the world. Profiles without a usable position, including `0, 0` placeholders, are dropped from the map and counted in a sidebar caption. When the selection spans more than one basin the map shows a world view and asks you to pick a single float instead of zooming to a band.
+- **Temperature versus depth:** a Plotly line chart with the depth axis reversed, so the surface is at the top.
+- **Average by depth layer and year:** a table of `AvgTempC`, `AvgSalinity` and `Readings` per layer and year, sorted by year and layer key.
+
+If the warehouse is unreachable, the page shows a message asking whether `argo_phase2.py` has been run, instead of a stack trace.
+
+## Data model
+
+A star schema: descriptive attributes live once in the dimensions, and the fact table keeps keys plus measures.
+
+| Table | Grain | Columns |
+| --- | --- | --- |
+| `DimFloat` | one row per float | `FloatKey`, `FloatId` |
+| `DimTime` | one row per profile date | `TimeKey` (`yyyymmdd`), `FullDate`, `Year`, `Quarter`, `Month`, `MonthName`, `Day` |
+| `DimLocation` | one row per rounded position | `LocationKey`, `Latitude`, `Longitude`, `Hemisphere` |
+| `DimDepthLayer` | fixed list of four layers | `DepthLayerKey`, `LayerName`, `MinPressureDbar`, `MaxPressureDbar` |
+| `FactOceanReadings` | one row per measurement | `ReadingKey`, `FloatKey`, `TimeKey`, `LocationKey`, `DepthLayerKey`, `CycleNumber`, `ProfileTime`, `PressureDbar`, `TemperatureC`, `SalinityPsu` |
+
+Depth layers are assigned by pressure, where 1 dbar is approximately 1 m: Epipelagic (0 to 200), Mesopelagic (200 to 1000), Bathypelagic (1000 to 4000) and Abyssopelagic (4000 to 12000). Surrogate keys are generated in pandas rather than by identity columns, so the same code loads SQL Server and SQLite. The load order follows the foreign keys: dimensions first, then the fact table. The verification queries at the end of Phase 2 report row counts, averages per depth layer and year, and an orphan count that must be zero.
+
+## What is not in this repository
+
+- `data/` in any form: downloaded NetCDF files (`data/raw`), local inputs (`data/floats`) and the processed CSV (`data/processed`).
+- Any `*.nc`, `*.db`, `*.sqlite` file, so no warehouse dump and no test database.
+- Virtual environments, `__pycache__`, `*.pyc`, editor and OS files.
+- Secrets: `.env` files, logs and passwords. The SQL Server password is required from the environment and the dbt password from `DBT_PASSWORD`; neither has a value in the repository.
+
+`.gitignore` enforces the list above, so a `data/` folder or a downloaded profile cannot be committed by accident.
+
+## Team
+
+Team 2, Suez Canal University:
+
+- Dr. Mahmoud Sami
+- Mazen Abdelkawey
+- Ahmed Abelghany
+- Sameh Sobhy
+- Mahmoud Nasr
+- Ahlam Tarek
