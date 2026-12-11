@@ -1,14 +1,14 @@
 # ===== ARGO Phase 2: Star Schema + Bulk Load (SQL Server) =====
-# طريقة التشغيل (ويندوز):
-# 0) ضع الملف جنب argo_phase1.py (غيّر الاسم من .txt الى .py)
+# How to run it (Windows):
+# 0) Keep this file next to argo_phase1.py (rename it from .txt to .py)
 # 1) pip install pandas xarray netCDF4 requests numpy sqlalchemy pyodbc
-# 2) لازم SQL Server شغال + "ODBC Driver 17 or 18 for SQL Server" متثبت
-# 3) python argo_phase2.py                 -> يحمّل في SQL Server قاعدة OceanDB
-#    لو السيرفر اسمه غير localhost:  set ARGO_SERVER=localhost\SQLEXPRESS
-#    لو عندك user/password (او Docker): set ARGO_DB_URL=mssql+pyodbc://sa:PASS@host:1433/OceanDB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
-#    لتجربة بدون SQL Server:         python argo_phase2.py --sqlite
-#    تحذير: التحميل بيمسح ويعيد إنشاء 5 جداول. على SQL Server لازم تأكد (تكتب اسم القاعدة) او تشغّل بـ --overwrite.
-# النتيجة: 4 Dimensions + FactOceanReadings، وبعدها بيعرض استعلامات Joins للتأكد.
+# 2) SQL Server must be running, and "ODBC Driver 17 or 18 for SQL Server" installed
+# 3) python argo_phase2.py                 -> loads the OceanDB database into SQL Server
+#    if the server name is not localhost:  set ARGO_SERVER=localhost\SQLEXPRESS
+#    if you have a user/password (or Docker): set ARGO_DB_URL=mssql+pyodbc://sa:PASS@host:1433/OceanDB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+#    to try it without SQL Server:         python argo_phase2.py --sqlite
+#    Warning: the load drops and recreates 5 tables. On SQL Server you must confirm (type the database name) or run with --overwrite.
+# Result: 4 dimensions + FactOceanReadings, then it prints join queries to verify the load.
 import os
 import sys
 import logging

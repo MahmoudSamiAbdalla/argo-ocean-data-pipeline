@@ -1,10 +1,10 @@
 # docker compose up -d sqlserver            (start the warehouse)
 # docker compose run --rm pipeline          (extract -> clean -> star schema -> load)
 # docker compose up dashboard               (open http://localhost:8501)
-# لازم تحدد باسورد SQL Server الأول (مفيش باسورد مكتوب في الملف):
-#   set MSSQL_SA_PASSWORD=<باسورد قوي>       (ويندوز)   أو   export MSSQL_SA_PASSWORD=...
-#   أو حطه في ملف .env جنب الملف ده بالشكل:  MSSQL_SA_PASSWORD=<باسورد قوي>
-# لو مش محدد، docker compose هيقف ويقولك تحطه.
+# Set the SQL Server password first (no password is written in this file):
+#   set MSSQL_SA_PASSWORD=<a strong password>      (Windows)   or   export MSSQL_SA_PASSWORD=...
+#   or put it in a .env file next to this one:  MSSQL_SA_PASSWORD=<a strong password>
+# If it is not set, docker compose stops and asks you for it.
 x-db-url: &dburl "mssql+pyodbc://sa:${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD before running (env var or .env file)}@sqlserver:1433/OceanDB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
 services:
   sqlserver:
